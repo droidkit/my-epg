@@ -43,6 +43,9 @@ _HOMOGLYPHS = str.maketrans({
     "у": "y", "х": "x", "к": "k", "м": "m", "т": "t",
 })
 
+_SHIFT_MARKER = re.compile(r"\(\+\d+\)")     # (+2), (+4), (+7) — time-shift
+_REGION_MARKER = re.compile(r"\[\w{2,3}\]")  # [KZ], [UA], [BY], [RU] — региональный вариант
+
 
 def normalize_name(name: str) -> str:
     if not name:
@@ -114,9 +117,20 @@ def download(url: str) -> bytes | None:
 def strip_ns(tag: str) -> str:
     return tag.split("}", 1)[1] if "}" in tag else tag
 
-
 def parse_xmltv(xml_content: bytes):
-    """Возвращает (channels_by_id, channels_by_name_norm, programmes_by_id)."""
+    """Возвращает (channels_by_id, channels_by_name_norm, programmes_by_id).
+
+    ★ channels_by_name строится с приоритетом «чистых» display-names:
+      - приоритет 0: без [..] и без (+N) — базовая версия канала
+      - приоритет 1: с [..] или (+N) — региональные / time-shifted варианты
+
+    Это защищает от коллизий вроде:
+      sts           ("СТС")       -> normalize -> "ctc"
+      sts-pl2       ("СТС (+2)")  -> normalize -> "ctc"
+      semtelesig-kz ("СТС [KZ]")  -> normalize -> "ctc"
+    Без приоритета побеждал тот, кто раньше в XML; с приоритетом
+    всегда побеждает базовая «СТС».
+    """
     try:
         root = ET.fromstring(xml_content)
     except ET.ParseError as e:
@@ -124,7 +138,7 @@ def parse_xmltv(xml_content: bytes):
         return {}, {}, {}
 
     channels_by_id = {}
-    channels_by_name = {}
+    display_names = []   # [(raw_name, ch_id), ...]
     programmes_by_id = {}
 
     for el in root:
@@ -135,17 +149,30 @@ def parse_xmltv(xml_content: bytes):
                 channels_by_id[ch_id] = el
                 for child in el:
                     if strip_ns(child.tag) == "display-name" and child.text:
-                        key = normalize_name(child.text)
-                        if key and key not in channels_by_name:
-                            channels_by_name[key] = ch_id
+                        raw = child.text.strip()
+                        if raw:
+                            display_names.append((raw, ch_id))
         elif local == "programme":
             ch_id = el.get("channel")
             if ch_id:
                 programmes_by_id.setdefault(ch_id, []).append(el)
 
+    def _priority(raw_name: str) -> int:
+        has_shift = bool(_SHIFT_MARKER.search(raw_name))
+        has_region = bool(_REGION_MARKER.search(raw_name))
+        return 0 if not (has_shift or has_region) else 1
+
+    channels_by_name = {}
+    for raw, ch_id in sorted(display_names, key=lambda x: _priority(x[0])):
+        key = normalize_name(raw)
+        if key and key not in channels_by_name:
+            channels_by_name[key] = ch_id
+
     print(f"  Каналов: {len(channels_by_id)}, "
-          f"программ: {sum(len(p) for p in programmes_by_id.values())}")
+          f"программ: {sum(len(p) for p in programmes_by_id.values())}, "
+          f"display-names: {len(display_names)}")
     return channels_by_id, channels_by_name, programmes_by_id
+
 
 
 # ---------------------------------------------------------------------------
